@@ -1,0 +1,538 @@
+desc: Grid Accents (velocity curve by beat position, velocity range, snapshots)
+// Shapes MIDI note velocities with curves that repeat with the beat, modelled
+// on Addictive Drums 2's Beat Transformer Accents and Range controls.
+//
+//   Bar:   peaks on the downbeat of each bar (negative = dips there)
+//   1/2:   peaks on beats 1 and 3 (negative = accents the backbeat, 2 and 4)
+//   1/4:   peaks on every quarter note, dips on the off-beat 8ths
+//   1/8:   peaks on every 8th note, dips on the 16ths in between
+//   1/16:  raises (or, negative, lowers) only the 16ths between the 8ths
+//   Sharpness: 0 = smooth curves; higher = narrow peaks with flat valleys
+//   Range: squeezes the resulting velocities into Min..Max
+//
+// Each note's velocity is raised or lowered by the curves' height at its
+// position. At 100%, one knob adds +64 at its peaks and -64 at its troughs,
+// which matches AD2 renders of the 1/4 knob at its extremes.
+//
+// Snapshots: 8 slots that each store the eight sound settings above. The
+// Snapshot parameter picks a slot; the settings glide to it over Morph time.
+// Click a slot to recall it, Shift-click to save into it, Alt-click to clear it.
+//
+// Put this before the drum instrument in the FX chain. Bars are assumed to
+// start at the project start, with no time signature changes.
+
+slider1:0<-100,100,1>-Bar accent (%)
+slider2:0<-100,100,1>-1/2 accent (%)
+slider3:0<-100,100,1>-1/4 accent (%)
+slider4:0<-100,100,1>-1/8 accent (%)
+slider5:0<-100,100,1>-1/16 accent (%)
+slider6:0<0,100,1>-Sharpness (%)
+slider7:1<1,127,1>-Range min velocity
+slider8:127<1,127,1>-Range max velocity
+slider9:1<1,8,1>-Snapshot
+slider10:500<0,4000,10>-Morph time (ms)
+
+@init
+ext_noinit = 1;       // run @init only on load, so playback start keeps state
+gfx_ext_retina = 1;   // ask for full resolution on Retina screens
+TAU = 2 * $pi;
+
+// Most velocity a single accent knob adds or removes at 100%
+MAX_OFFSET = 64;
+
+// ---- Memory layout ----
+// Recent notes, for the display: 4 values per note
+NOTE_BUF   = 0;
+NOTE_COUNT = 64;
+NOTE_SIZE  = 4;       // [position in quarter notes, position in bar 0..1, velocity in, velocity out]
+memset(NOTE_BUF, 0, NOTE_COUNT * NOTE_SIZE);
+note_head = 0;
+last_note_pos = 0;
+
+// Snapshots: 8 slots of [saved flag, slider3 .. slider5]
+SNAP_BUF   = 1024;
+SNAP_COUNT = 8;
+SNAP_SIZE  = 9;
+SOUND_PARAMS = 8;     // sliders 1-8 are stored in snapshots
+
+// Morph: start and target values, indexed 1..8 by slider number
+MORPH_FROM = 1200;
+MORPH_TO   = 1220;
+morph_active = 0;
+morph_t = 0;
+
+last_snapshot = -1;   // -1 = not known yet (set from slider9 on the first block)
+reload_request = 0;   // set by the UI to recall the slot that's already selected
+
+// ---- The velocity curves (used by the audio thread) ----
+// The display draws the same curves with its own copies of these functions
+// (the _ui versions, below), because @gfx runs on a different thread and EEL2
+// function variables are shared between calls, not per call.
+
+// c is a cosine (-1..1). k = 1 leaves it alone; larger k narrows the peaks.
+function shaped(c, k) ( 2 * ((c + 1) / 2) ^ k - 1 );
+
+// Bars, in quarter notes. No variables of its own, so both threads can use it.
+function quarter_notes_per_bar() ( ts_denom > 0 ? ts_num * 4 / ts_denom : 4 );
+
+// Velocity to add at a position (in quarter notes); negative lowers it
+function curve_offset(pos) local(k)
+(
+  k = 1 + slider6 / 100 * 7;
+  MAX_OFFSET * (
+      slider1 * shaped(cos(TAU * pos / quarter_notes_per_bar()), k)
+    + slider2 * shaped(cos(TAU * pos / 2), k)
+    + slider3 * shaped(cos(TAU * pos), k)
+    + slider4 * shaped(cos(2 * TAU * pos), k)
+    // 1/16: 0 on every 8th, full on the 16ths between them
+    + slider5 * (shaped(-cos(2 * TAU * pos), k) + 1) / 2
+  ) / 100;
+);
+
+// Map velocity 1..127 onto Min..Max
+function apply_range(v) ( slider7 + (v - 1) / 126 * (slider8 - slider7) );
+
+// Begin gliding sliders 1-8 from their current values to a saved slot
+function start_morph(slot) local(entry, j)
+(
+  entry = SNAP_BUF + (slot - 1) * SNAP_SIZE;
+  entry[0] ? (
+    j = 1;
+    loop(SOUND_PARAMS,
+      MORPH_FROM[j] = slider(j);
+      MORPH_TO[j] = entry[j];
+      j += 1;
+    );
+    morph_t = 0;
+    morph_active = 1;
+  );
+);
+
+// Move the morph forward by one audio block
+function advance_morph() local(t, eased, j)
+(
+  morph_t += (slider10 > 0 ? samplesblock / srate / (slider10 / 1000) : 1);
+  t = min(1, morph_t);
+  eased = t * t * (3 - 2 * t);   // ease in and out
+  j = 1;
+  loop(SOUND_PARAMS,
+    slider(j) = MORPH_FROM[j] + (MORPH_TO[j] - MORPH_FROM[j]) * eased;
+    j += 1;
+  );
+  sliderchange(2 ^ SOUND_PARAMS - 1);   // update REAPER's view of sliders 1-8
+  t >= 1 ? (morph_active = 0);
+);
+
+// ---- UI functions (called only from @gfx, which runs on the UI thread) ----
+
+function shaped_ui(c, k) ( 2 * ((c + 1) / 2) ^ k - 1 );
+function curve_offset_ui(p) local(k)
+(
+  k = 1 + slider6 / 100 * 7;
+  MAX_OFFSET * (
+      slider1 * shaped_ui(cos(TAU * p / quarter_notes_per_bar()), k)
+    + slider2 * shaped_ui(cos(TAU * p / 2), k)
+    + slider3 * shaped_ui(cos(TAU * p), k)
+    + slider4 * shaped_ui(cos(2 * TAU * p), k)
+    + slider5 * (shaped_ui(-cos(2 * TAU * p), k) + 1) / 2
+  ) / 100;
+);
+
+// ---- Controls, by slider number ----
+// Accents (1-5), Sharpness (6), Range handles (7 min, 8 max), Morph time (10).
+// Slider 9 (Snapshot) is set by the slot buttons, not dragged.
+function is_accent(i)       ( i <= 5 );
+function control_min(i)     ( is_accent(i) ? -100 : (i == 7 ? 1 : (i == 8 ? slider7 : 0)) );
+function control_max(i)     ( is_accent(i) ? 100 : (i == 6 ? 100 : (i == 7 ? slider8 : (i == 8 ? 127 : 4000))) );
+function control_default(i) ( i == 8 ? 127 : (i == 7 ? 1 : (i == 10 ? 500 : 0)) );
+function control_span(i)    ( is_accent(i) ? 200 : (i == 6 ? 100 : (i == 10 ? 4000 : 126)) );
+
+function set_control(i, value) local(step)
+(
+  step = (i == 10 ? 10 : 1);
+  slider(i) = floor(max(control_min(i), min(control_max(i), value)) / step + 0.5) * step;
+  slider_automate(2 ^ (i - 1));   // tell REAPER, so automation and MIDI learn follow
+  i <= SOUND_PARAMS ? (morph_active = 0);   // a hand on a knob stops a morph
+);
+
+// Accent panel knobs, left to right, are sliders 1-6
+function accent_knob_slider(col) ( col );
+function accent_knob_label(col)  ( col == 1 ? "Bar" : (col == 2 ? "1/2" : (col == 3 ? "1/4" : (col == 4 ? "1/8" : (col == 5 ? "1/16" : "Sharpness")))) );
+ACCENT_KNOBS = 6;
+
+// ---- Drawing helpers ----
+function set_green() ( gfx_set(0.45, 0.80, 0.40) );
+function set_dim()   ( gfx_set(0.35, 0.35, 0.35) );
+
+function draw_centered(text, cx, y) local(w, h)
+(
+  gfx_measurestr(text, w, h);
+  gfx_x = cx - w / 2;
+  gfx_y = y;
+  gfx_drawstr(text);
+);
+
+function draw_panel(x, y, w, h, title, active)
+(
+  gfx_set(0.15, 0.15, 0.15); gfx_rect(x, y, w, h);
+  active ? set_green() : set_dim();
+  gfx_circle(x + 14 * s, y + 16 * s, 5 * s, 1, 1);
+  gfx_set(0.88, 0.88, 0.84);
+  gfx_x = x + 28 * s; gfx_y = y + 9 * s;
+  gfx_drawstr(title);
+);
+
+function value_text(i)
+(
+  is_accent(i) ? sprintf(#, "%+d%%", slider(i)) : (
+    i == 10 ? (slider10 < 1000 ? sprintf(#, "%d ms", slider10) : sprintf(#, "%.1f s", slider10 / 1000))
+            : sprintf(#, "%d%%", slider(i))
+  );
+);
+
+// Knob for slider i. labels_below = 0 puts the label and value to the right.
+function draw_knob(cx, cy, r, i, label, labels_below) local(t, angle, start, k)
+(
+  // value -> angle, sweeping 270 degrees with 0 at the top
+  t = (slider(i) - control_min(i)) / (control_max(i) - control_min(i));
+  angle = (t * 2 - 1) * 0.75 * $pi;
+  start = (is_accent(i) ? 0 : -0.75 * $pi);   // accents grow out from the centre
+
+  gfx_set(0.25, 0.25, 0.25);
+  k = 0; loop(3 * s, gfx_arc(cx, cy, r + 4 * s + k, -0.75 * $pi, 0.75 * $pi, 1); k += 1; );
+  set_green();
+  k = 0; loop(3 * s, gfx_arc(cx, cy, r + 4 * s + k, min(start, angle), max(start, angle), 1); k += 1; );
+
+  gfx_set(0.13, 0.13, 0.13); gfx_circle(cx, cy, r, 1, 1);
+  gfx_set(0.85, 0.85, 0.80); gfx_circle(cx, cy, r, 0, 1);
+  k = -s; loop(2 * s + 1,
+    gfx_line(cx + k, cy, cx + k + sin(angle) * r * 0.85, cy - cos(angle) * r * 0.85, 1);
+    k += 1;
+  );
+
+  labels_below ? (
+    gfx_set(0.75, 0.75, 0.72);
+    draw_centered(label, cx, cy + r + 10 * s);
+    gfx_set(0.55, 0.55, 0.52);
+    draw_centered(value_text(i), cx, cy + r + 27 * s);
+  ) : (
+    gfx_set(0.75, 0.75, 0.72);
+    gfx_x = cx + r + 12 * s; gfx_y = cy - 15 * s;
+    gfx_drawstr(label);
+    gfx_set(0.55, 0.55, 0.52);
+    gfx_x = cx + r + 12 * s; gfx_y = cy + 2 * s;
+    gfx_drawstr(value_text(i));
+  );
+);
+
+// Positions (all set by the layout code in @gfx)
+function knob_x(col) ( accents_x + accents_w * (col - 0.5) / ACCENT_KNOBS );
+function handle_y(v) ( track_bottom - (v - 1) / 126 * (track_bottom - track_top) );
+function velocity_y(v) ( graph_y + graph_h - 4 * s - v / 127 * (graph_h - 8 * s) );
+function slot_x(j) ( slots_x + (j - 1) * slot_w );
+
+// Which control is under the mouse (slider number, or 0)
+function control_at_mouse() local(col, found, d_min, d_max)
+(
+  found = 0;
+  col = 1;
+  loop(ACCENT_KNOBS,
+    abs(mouse_x - knob_x(col)) < accents_w / (2 * ACCENT_KNOBS) && abs(mouse_y - knob_y) < knob_r + 20 * s ? (
+      found = accent_knob_slider(col);
+    );
+    col += 1;
+  );
+  !found && abs(mouse_x - track_x) < 22 * s && mouse_y > panel_y && mouse_y < panel_y + panel_h ? (
+    d_min = abs(mouse_y - handle_y(slider7));
+    d_max = abs(mouse_y - handle_y(slider8));
+    min(d_min, d_max) < 14 * s ? (
+      // If the handles overlap, grab Max when the mouse is above them
+      d_min == d_max ? (found = (mouse_y < handle_y(slider8) ? 8 : 7))
+                     : (found = (d_max < d_min ? 8 : 7));
+    );
+  );
+  !found && abs(mouse_x - morph_x) < morph_r + 8 * s && abs(mouse_y - morph_y) < morph_r + 8 * s ? (
+    found = 10;
+  );
+  found;
+);
+
+// Which snapshot slot is under the mouse (1-8, or 0)
+function slot_at_mouse() local(j, found)
+(
+  found = 0;
+  mouse_y >= slot_top && mouse_y <= slot_top + slot_h && mouse_x >= slots_x ? (
+    j = floor((mouse_x - slots_x) / slot_w) + 1;
+    j <= SNAP_COUNT && mouse_x < slot_x(j) + slot_w - 4 * s ? (found = j);
+  );
+  found;
+);
+
+// Number of pixels a drag must cover to go through a control's whole range
+function full_drag_pixels(i) ( i == 7 || i == 8 ? track_bottom - track_top : 200 * s );
+
+// ---- UI state ----
+dragging = 0;         // which control is being dragged (slider number, 0 = none)
+prev_mouse_down = 0;
+last_click_time = 0;
+last_click_ctrl = 0;
+
+@serialize
+// Save and load the snapshot slots with the project
+file_mem(0, SNAP_BUF, SNAP_COUNT * SNAP_SIZE);
+
+@block
+// ---- Snapshots ----
+last_snapshot < 0 ? (last_snapshot = slider9);
+slider9 != last_snapshot || reload_request ? (
+  last_snapshot = slider9;
+  reload_request = 0;
+  start_morph(slider9);
+);
+morph_active ? advance_morph();
+
+// ---- Notes ----
+while (midirecv(offset, msg1, msg2, msg3)) (
+  is_note_on = (msg1 & 0xF0) == 0x90 && msg3 > 0;
+
+  is_note_on ? (
+    velocity_in = msg3;
+    change = 0;
+
+    // The grid position only means something while REAPER is playing
+    is_playing = play_state & 1;
+    is_playing ? (
+      note_pos = beat_position + (offset / srate) * (tempo / 60);
+      change = curve_offset(note_pos);
+    );
+
+    velocity = max(1, min(127, msg3 + change));
+    velocity = apply_range(velocity);
+    msg3 = max(1, min(127, floor(velocity + 0.5)));
+
+    // Remember the note for the display
+    is_playing ? (
+      bar_len = quarter_notes_per_bar();
+      entry = NOTE_BUF + note_head * NOTE_SIZE;
+      entry[0] = note_pos;
+      entry[1] = (note_pos - floor(note_pos / bar_len) * bar_len) / bar_len;
+      entry[2] = velocity_in;
+      entry[3] = msg3;
+      note_head = (note_head + 1) % NOTE_COUNT;
+      last_note_pos = note_pos;
+    );
+  );
+
+  midisend(offset, msg1, msg2, msg3);
+);
+
+@gfx 680 430
+// ---- Layout ----
+s = max(1, gfx_ext_retina);
+gfx_setfont(1, "Helvetica", 13 * s);
+pad = 8 * s;
+header = 32 * s;
+
+gfx_set(0.09, 0.09, 0.09); gfx_rect(0, 0, gfx_w, gfx_h);
+
+graph_x = pad; graph_y = pad;
+graph_w = gfx_w - 2 * pad;
+graph_h = floor(gfx_h * 0.36);
+
+snap_h = 60 * s;
+panel_y = graph_y + graph_h + pad;
+panel_h = gfx_h - panel_y - pad - snap_h - pad;
+accents_x = pad;
+accents_w = floor((gfx_w - 3 * pad) * 0.8);
+range_x = accents_x + accents_w + pad;
+range_w = gfx_w - range_x - pad;
+
+knob_r = max(10 * s, min(accents_w / ACCENT_KNOBS * 0.22, (panel_h - header) * 0.2));
+knob_y = panel_y + header + (panel_h - header) * 0.35;
+
+track_x = range_x + range_w / 2;
+track_top = panel_y + header + 10 * s;
+track_bottom = panel_y + panel_h - 30 * s;
+
+snap_y = panel_y + panel_h + pad;
+morph_r = 13 * s;
+morph_x = gfx_w - pad - 110 * s;
+morph_y = snap_y + snap_h / 2;
+slots_x = pad + 130 * s;
+slot_w = (morph_x - morph_r - 24 * s - slots_x) / SNAP_COUNT;
+slot_h = 26 * s;
+slot_top = snap_y + (snap_h - slot_h) / 2;
+
+// ---- Mouse ----
+mouse_down = mouse_cap & 1;
+fine = mouse_cap & 8;   // Shift: fine adjustment on controls, save on slots
+alt = mouse_cap & 16;   // Alt (Option): clear a slot
+
+mouse_down && !prev_mouse_down ? (
+  slot = slot_at_mouse();
+  slot ? (
+    slot_entry = SNAP_BUF + (slot - 1) * SNAP_SIZE;
+    fine ? (
+      // Shift-click: save the current settings into the slot and select it
+      j = 1;
+      loop(SOUND_PARAMS, slot_entry[j] = slider(j); j += 1; );
+      slot_entry[0] = 1;
+      morph_active = 0;
+      last_snapshot = slot;
+      slider9 = slot;
+      slider_automate(2 ^ 8);
+    ) : (
+      alt ? (
+        // Alt-click: clear the slot
+        slot_entry[0] = 0;
+      ) : (
+        // Click: recall the slot (again, if it's already selected)
+        slot_entry[0] ? (
+          slot == slider9 ? (reload_request = 1) : (
+            slider9 = slot;
+            slider_automate(2 ^ 8);
+          );
+        );
+      );
+    );
+  ) : (
+    clicked = control_at_mouse();
+    clicked ? (
+      // Double-click resets to the default value
+      clicked == last_click_ctrl && time_precise() - last_click_time < 0.3 ? (
+        set_control(clicked, control_default(clicked));
+        dragging = 0;
+      ) : (
+        dragging = clicked;
+        drag_value = slider(clicked);
+        last_y = mouse_y;
+      );
+      last_click_ctrl = clicked;
+      last_click_time = time_precise();
+    );
+  );
+);
+
+mouse_down && dragging ? (
+  drag_value += (last_y - mouse_y) * control_span(dragging) / full_drag_pixels(dragging) / (fine ? 10 : 1);
+  drag_value = max(control_min(dragging), min(control_max(dragging), drag_value));
+  last_y = mouse_y;
+  set_control(dragging, drag_value);
+);
+
+!mouse_down ? (dragging = 0);
+prev_mouse_down = mouse_down;
+
+// Scroll wheel: 5 per notch, 1 with Shift (Morph time: 50 ms, or 10 with Shift)
+mouse_wheel != 0 ? (
+  hovered = control_at_mouse();
+  hovered ? set_control(hovered, slider(hovered) + mouse_wheel / 120 * (fine ? 1 : 5) * (hovered == 10 ? 10 : 1));
+  mouse_wheel = 0;
+);
+
+// ---- Graph: one bar, 16th-note grid ----
+gfx_set(0.14, 0.14, 0.14); gfx_rect(graph_x, graph_y, graph_w, graph_h);
+
+bar_qn = quarter_notes_per_bar();
+sixteenths = floor(bar_qn * 4 + 0.5);
+g = 0;
+loop(sixteenths + 1,
+  gx = graph_x + graph_w * g / sixteenths;
+  g % 4 == 0 ? gfx_set(0.30, 0.30, 0.30) : gfx_set(0.20, 0.20, 0.20);
+  gfx_line(gx, graph_y, gx, graph_y + graph_h - 1);
+  g += 1;
+);
+
+// Centre line = no change
+graph_mid = graph_y + graph_h / 2;
+gfx_set(0.28, 0.28, 0.28);
+gfx_line(graph_x, graph_mid, graph_x + graph_w, graph_mid);
+
+// The combined curve: -64..+64 drawn from bottom to top (more is clipped at the edges)
+gfx_set(0.55, 0.55, 0.52);
+gx = 0;
+loop(floor(graph_w / s) + 1,
+  change_ui = max(-MAX_OFFSET, min(MAX_OFFSET, curve_offset_ui(gx / graph_w * bar_qn)));
+  gy = graph_mid - change_ui / MAX_OFFSET * graph_h * 0.45;
+  gx == 0 ? (gfx_x = graph_x; gfx_y = gy) : gfx_lineto(graph_x + gx, gy, 1);
+  gx += s;
+);
+
+// Notes from the last bar: hollow circle = velocity in, green dot = velocity out
+n = 0;
+loop(NOTE_COUNT,
+  e = NOTE_BUF + n * NOTE_SIZE;
+  e[3] > 0 && e[0] > last_note_pos - bar_qn && e[0] <= last_note_pos ? (
+    nx = graph_x + graph_w * e[1];
+    gfx_set(0.40, 0.40, 0.38);
+    gfx_line(nx, velocity_y(e[2]), nx, velocity_y(e[3]));
+    gfx_circle(nx, velocity_y(e[2]), 3 * s, 0, 1);
+    set_green();
+    gfx_circle(nx, velocity_y(e[3]), 3 * s, 1, 1);
+  );
+  n += 1;
+);
+
+// Playhead
+play_state & 1 ? (
+  play_frac = (beat_position - floor(beat_position / bar_qn) * bar_qn) / bar_qn;
+  gfx_set(0.85, 0.85, 0.80, 0.6);
+  gfx_line(graph_x + graph_w * play_frac, graph_y, graph_x + graph_w * play_frac, graph_y + graph_h - 1);
+  gfx_a = 1;
+);
+
+// ---- Accents panel ----
+draw_panel(accents_x, panel_y, accents_w, panel_h, "ACCENTS",
+           slider3 != 0 || slider4 != 0 || slider2 != 0 || slider1 != 0 || slider5 != 0);
+col = 1;
+loop(ACCENT_KNOBS,
+  draw_knob(knob_x(col), knob_y, knob_r, accent_knob_slider(col), accent_knob_label(col), 1);
+  col += 1;
+);
+
+// ---- Range panel: track, green band between Min and Max, two handles ----
+draw_panel(range_x, panel_y, range_w, panel_h, "RANGE", slider7 > 1 || slider8 < 127);
+track_half_w = 5 * s;
+gfx_set(0.28, 0.28, 0.28);
+gfx_rect(track_x - track_half_w, track_top, 2 * track_half_w, track_bottom - track_top);
+set_green();
+gfx_rect(track_x - track_half_w, handle_y(slider8), 2 * track_half_w, handle_y(slider7) - handle_y(slider8));
+
+// Max handle on the right, Min handle on the left, as in AD2
+gfx_set(0.13, 0.13, 0.13);
+gfx_circle(track_x + track_half_w + 7 * s, handle_y(slider8), 6 * s, 1, 1);
+gfx_circle(track_x - track_half_w - 7 * s, handle_y(slider7), 6 * s, 1, 1);
+gfx_set(0.85, 0.85, 0.80);
+gfx_circle(track_x + track_half_w + 7 * s, handle_y(slider8), 6 * s, 0, 1);
+gfx_circle(track_x - track_half_w - 7 * s, handle_y(slider7), 6 * s, 0, 1);
+
+gfx_set(0.55, 0.55, 0.52);
+draw_centered(sprintf(#, "%d - %d", slider7, slider8), track_x, track_bottom + 10 * s);
+
+// ---- Snapshots panel: 8 slot buttons and the Morph time knob ----
+draw_panel(pad, snap_y, gfx_w - 2 * pad, snap_h, "SNAPSHOTS", morph_active);
+j = 1;
+loop(SNAP_COUNT,
+  slot_entry = SNAP_BUF + (j - 1) * SNAP_SIZE;
+  bx = slot_x(j);
+  bw = slot_w - 4 * s;
+
+  // Filled = saved; outlined in green = selected
+  slot_entry[0] ? gfx_set(0.26, 0.30, 0.25) : gfx_set(0.19, 0.19, 0.19);
+  gfx_rect(bx, slot_top, bw, slot_h);
+  j == slider9 ? set_green() : gfx_set(0.30, 0.30, 0.30);
+  gfx_rect(bx, slot_top, bw, slot_h, 0);
+  j == slider9 ? gfx_rect(bx + 1, slot_top + 1, bw - 2, slot_h - 2, 0);
+
+  slot_entry[0] ? gfx_set(0.88, 0.88, 0.84) : gfx_set(0.40, 0.40, 0.40);
+  draw_centered(sprintf(#, "%d", j), bx + bw / 2, slot_top + (slot_h - 13 * s) / 2);
+  j += 1;
+);
+
+// Morph progress bar under the selected slot
+morph_active ? (
+  set_green();
+  gfx_rect(slot_x(slider9), slot_top + slot_h + 3 * s, (slot_w - 4 * s) * min(1, morph_t), 2 * s);
+);
+
+draw_knob(morph_x, morph_y, morph_r, 10, "Morph", 0);
