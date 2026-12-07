@@ -14,7 +14,7 @@ between them.
 ## Install
 
 1. In REAPER, choose Options › Show REAPER resource path, and copy
-   `eminor_grid_accents.jsfx` into the `Effects` folder there.
+   `grid_accents.jsfx` into the `Effects` folder there.
 2. In the Add FX window, press F5 to rescan.
 3. Add **JS: Grid Accents** to a drum track, before the drum instrument.
 
