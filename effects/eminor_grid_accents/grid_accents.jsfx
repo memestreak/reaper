@@ -8,13 +8,15 @@ desc: Grid Accents (velocity curve by beat position, velocity range, snapshots)
 //   1/8:   peaks on every 8th note, dips on the 16ths in between
 //   1/16:  raises (or, negative, lowers) only the 16ths between the 8ths
 //   Sharpness: 0 = smooth curves; higher = narrow peaks with flat valleys
+//   Phase: slides the combined curve along the bar (360 degrees = one bar,
+//          positive = later)
 //   Range: squeezes the resulting velocities into Min..Max
 //
 // Each note's velocity is raised or lowered by the curves' height at its
 // position. At 100%, one knob adds +64 at its peaks and -64 at its troughs,
 // which matches AD2 renders of the 1/4 knob at its extremes.
 //
-// Snapshots: 8 slots that each store the eight sound settings above. The
+// Snapshots: 8 slots that each store all the sound settings above. The
 // Snapshot parameter picks a slot; the settings glide to it over Morph time.
 // Click a slot to recall it, Shift-click to save into it, Alt-click to clear it.
 //
@@ -31,6 +33,7 @@ slider7:1<1,127,1>-Range min velocity
 slider8:127<1,127,1>-Range max velocity
 slider9:1<1,8,1>-Snapshot
 slider10:500<0,4000,10>-Morph time (ms)
+slider11:0<-180,180,0.5>-Phase offset (degrees)
 
 @init
 ext_noinit = 1;       // run @init only on load, so playback start keeps state
@@ -55,9 +58,15 @@ SNAP_COUNT = 8;
 SNAP_SIZE  = 9;
 SOUND_PARAMS = 8;     // sliders 1-8 are stored in snapshots
 
+// Each slot's Phase offset. Kept apart from SNAP_BUF so that projects saved
+// before Phase existed still load.
+SNAP_PHASE = 1100;
+
 // Morph: start and target values, indexed 1..8 by slider number
 MORPH_FROM = 1200;
 MORPH_TO   = 1220;
+morph_from_phase = 0;
+morph_to_phase = 0;
 morph_active = 0;
 morph_t = 0;
 
@@ -75,9 +84,14 @@ function shaped(c, k) ( 2 * ((c + 1) / 2) ^ k - 1 );
 // Bars, in quarter notes. No variables of its own, so both threads can use it.
 function quarter_notes_per_bar() ( ts_denom > 0 ? ts_num * 4 / ts_denom : 4 );
 
+// How far Phase offset moves the combined curve, in quarter notes. 360 degrees
+// is one bar, the width of the graph. Both threads can use this one too.
+function phase_shift() ( slider11 / 360 * quarter_notes_per_bar() );
+
 // Velocity to add at a position (in quarter notes); negative lowers it
 function curve_offset(pos) local(k)
 (
+  pos -= phase_shift();   // moves all the accents together
   k = 1 + slider6 / 100 * 7;
   MAX_OFFSET * (
       slider1 * shaped(cos(TAU * pos / quarter_notes_per_bar()), k)
@@ -92,7 +106,7 @@ function curve_offset(pos) local(k)
 // Map velocity 1..127 onto Min..Max
 function apply_range(v) ( slider7 + (v - 1) / 126 * (slider8 - slider7) );
 
-// Begin gliding sliders 1-8 from their current values to a saved slot
+// Begin gliding the sound settings from their current values to a saved slot
 function start_morph(slot) local(entry, j)
 (
   entry = SNAP_BUF + (slot - 1) * SNAP_SIZE;
@@ -103,6 +117,8 @@ function start_morph(slot) local(entry, j)
       MORPH_TO[j] = entry[j];
       j += 1;
     );
+    morph_from_phase = slider11;
+    morph_to_phase = SNAP_PHASE[slot - 1];
     morph_t = 0;
     morph_active = 1;
   );
@@ -119,7 +135,9 @@ function advance_morph() local(t, eased, j)
     slider(j) = MORPH_FROM[j] + (MORPH_TO[j] - MORPH_FROM[j]) * eased;
     j += 1;
   );
+  slider11 = morph_from_phase + (morph_to_phase - morph_from_phase) * eased;
   sliderchange(2 ^ SOUND_PARAMS - 1);   // update REAPER's view of sliders 1-8
+  sliderchange(2 ^ 10);                 // and of slider 11
   t >= 1 ? (morph_active = 0);
 );
 
@@ -128,6 +146,7 @@ function advance_morph() local(t, eased, j)
 function shaped_ui(c, k) ( 2 * ((c + 1) / 2) ^ k - 1 );
 function curve_offset_ui(p) local(k)
 (
+  p -= phase_shift();
   k = 1 + slider6 / 100 * 7;
   MAX_OFFSET * (
       slider1 * shaped_ui(cos(TAU * p / quarter_notes_per_bar()), k)
@@ -139,26 +158,29 @@ function curve_offset_ui(p) local(k)
 );
 
 // ---- Controls, by slider number ----
-// Accents (1-5), Sharpness (6), Range handles (7 min, 8 max), Morph time (10).
+// Accents (1-5), Sharpness (6), Range handles (7 min, 8 max), Morph time (10),
+// Phase offset (11).
 // Slider 9 (Snapshot) is set by the slot buttons, not dragged.
 function is_accent(i)       ( i <= 5 );
-function control_min(i)     ( is_accent(i) ? -100 : (i == 7 ? 1 : (i == 8 ? slider7 : 0)) );
-function control_max(i)     ( is_accent(i) ? 100 : (i == 6 ? 100 : (i == 7 ? slider8 : (i == 8 ? 127 : 4000))) );
+function is_phase(i)        ( i == 11 );
+function is_bipolar(i)      ( is_accent(i) || is_phase(i) );   // zero is in the middle
+function control_min(i)     ( is_accent(i) ? -100 : (is_phase(i) ? -180 : (i == 7 ? 1 : (i == 8 ? slider7 : 0))) );
+function control_max(i)     ( is_accent(i) ? 100 : (is_phase(i) ? 180 : (i == 6 ? 100 : (i == 7 ? slider8 : (i == 8 ? 127 : 4000)))) );
 function control_default(i) ( i == 8 ? 127 : (i == 7 ? 1 : (i == 10 ? 500 : 0)) );
-function control_span(i)    ( is_accent(i) ? 200 : (i == 6 ? 100 : (i == 10 ? 4000 : 126)) );
+function control_span(i)    ( is_accent(i) ? 200 : (is_phase(i) ? 360 : (i == 6 ? 100 : (i == 10 ? 4000 : 126))) );
 
 function set_control(i, value) local(step)
 (
-  step = (i == 10 ? 10 : 1);
+  step = (i == 10 ? 10 : (is_phase(i) ? 0.5 : 1));
   slider(i) = floor(max(control_min(i), min(control_max(i), value)) / step + 0.5) * step;
   slider_automate(2 ^ (i - 1));   // tell REAPER, so automation and MIDI learn follow
-  i <= SOUND_PARAMS ? (morph_active = 0);   // a hand on a knob stops a morph
+  (i <= SOUND_PARAMS || is_phase(i)) ? (morph_active = 0);   // a hand on a knob stops a morph
 );
 
-// Accent panel knobs, left to right, are sliders 1-6
-function accent_knob_slider(col) ( col );
-function accent_knob_label(col)  ( col == 1 ? "Bar" : (col == 2 ? "1/2" : (col == 3 ? "1/4" : (col == 4 ? "1/8" : (col == 5 ? "1/16" : "Sharpness")))) );
-ACCENT_KNOBS = 6;
+// Accent panel knobs, left to right, are sliders 1-6, then Phase (slider 11)
+function accent_knob_slider(col) ( col == 7 ? 11 : col );
+function accent_knob_label(col)  ( col == 1 ? "Bar" : (col == 2 ? "1/2" : (col == 3 ? "1/4" : (col == 4 ? "1/8" : (col == 5 ? "1/16" : (col == 6 ? "Sharpness" : "Phase"))))) );
+ACCENT_KNOBS = 7;
 
 // ---- Drawing helpers ----
 function set_green() ( gfx_set(0.45, 0.80, 0.40) );
@@ -185,8 +207,10 @@ function draw_panel(x, y, w, h, title, active)
 function value_text(i)
 (
   is_accent(i) ? sprintf(#, "%+d%%", slider(i)) : (
-    i == 10 ? (slider10 < 1000 ? sprintf(#, "%d ms", slider10) : sprintf(#, "%.1f s", slider10 / 1000))
-            : sprintf(#, "%d%%", slider(i))
+    is_phase(i) ? sprintf(#, "%+.1f deg", slider(i)) : (
+      i == 10 ? (slider10 < 1000 ? sprintf(#, "%d ms", slider10) : sprintf(#, "%.1f s", slider10 / 1000))
+              : sprintf(#, "%d%%", slider(i))
+    )
   );
 );
 
@@ -196,7 +220,7 @@ function draw_knob(cx, cy, r, i, label, labels_below) local(t, angle, start, k)
   // value -> angle, sweeping 270 degrees with 0 at the top
   t = (slider(i) - control_min(i)) / (control_max(i) - control_min(i));
   angle = (t * 2 - 1) * 0.75 * $pi;
-  start = (is_accent(i) ? 0 : -0.75 * $pi);   // accents grow out from the centre
+  start = (is_bipolar(i) ? 0 : -0.75 * $pi);   // bipolar knobs grow out from the centre
 
   gfx_set(0.25, 0.25, 0.25);
   k = 0; loop(3 * s, gfx_arc(cx, cy, r + 4 * s + k, -0.75 * $pi, 0.75 * $pi, 1); k += 1; );
@@ -280,6 +304,11 @@ last_click_ctrl = 0;
 @serialize
 // Save and load the snapshot slots with the project
 file_mem(0, SNAP_BUF, SNAP_COUNT * SNAP_SIZE);
+
+// A project saved before Phase existed ends here: give its slots a phase of 0.
+// (file_avail is 0 at the end when loading, and negative when saving.)
+file_avail(0) == 0 ? memset(SNAP_PHASE, 0, SNAP_COUNT)
+                   : file_mem(0, SNAP_PHASE, SNAP_COUNT);
 
 @block
 // ---- Snapshots ----
@@ -376,6 +405,7 @@ mouse_down && !prev_mouse_down ? (
       // Shift-click: save the current settings into the slot and select it
       j = 1;
       loop(SOUND_PARAMS, slot_entry[j] = slider(j); j += 1; );
+      SNAP_PHASE[slot - 1] = slider11;
       slot_entry[0] = 1;
       morph_active = 0;
       last_snapshot = slot;

@@ -42,6 +42,10 @@ troughs. The curves add together, and the result is limited to 1–127.
   curves are smooth, and a 16th between two 8ths is left alone by the
   1/8 curve; higher values push notes away from the peaks toward the
   trough amount.
+- **Phase** slides the combined curve, with all the accents added
+  together, earlier (negative) or later (positive). 360° is one bar, the
+  width of the graph, so ±180° moves it up to half a bar. In 4/4, 90° is
+  one beat, 45° an 8th and 22.5° a 16th. The notes stay where they are.
 - **Range** rescales velocities into Min–Max (it does not cut them off):
   with 40–100, 1 becomes 40, 64 becomes 70 and 127 becomes 100. Drag the
   left handle for Min and the right one for Max.
@@ -63,7 +67,8 @@ stopped there is no beat position, so only Range applies.
   at its new one. A playhead follows playback.
 - **Knobs**: drag up or down; hold Shift for fine steps. The scroll
   wheel moves 5 per notch (1 with Shift). Double-click resets a knob.
-- **Snapshots**: eight slots of the accent, Sharpness and Range settings.
+- **Snapshots**: eight slots of the accent, Sharpness, Phase and Range
+  settings.
   - Click a slot to glide to it; click the current slot to return to it
     after changing knobs.
   - Shift-click saves the current settings into a slot.
@@ -93,6 +98,7 @@ draws its own, but still appear in automation lanes and the Param menu.
 | 8 | Range max velocity | 1–127 |
 | 9 | Snapshot | 1–8 |
 | 10 | Morph time | 0–4000 ms |
+| 11 | Phase offset | −180 to +180°, in 0.5° steps |
 
 Map a MIDI controller to any of them with Param › Learn. A CC mapped to
 **Snapshot** switches slots, and automating it changes snapshots on the
